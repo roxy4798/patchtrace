@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PatchTrace — an upgrade plan you can audit, span by span</title>
+<meta name="description" content="A small Gemini agent that reviews a public repository's dependencies with real tools, traced end to end in Sentry.">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2317202a'/%3E%3Cpath d='M6 9h20M6 16h12M6 23h16' stroke='%23f2a65a' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="masthead">
+  <a class="brand" href="/">
+    <svg width="34" height="34" viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="6" fill="#17202a"/>
+      <path d="M6 9h20M6 16h12M6 23h16" stroke="#f2a65a" stroke-width="3" stroke-linecap="round"/>
+    </svg>
+    <span>Patch<em>Trace</em></span>
+  </a>
+  <div class="ledger" id="status-ledger" aria-live="polite">
+    <span class="ledger-item"><i class="dot" id="dot-gemini"></i>Gemini <b id="status-gemini">checking…</b></span>
+    <span class="ledger-item"><i class="dot" id="dot-sentry"></i>Sentry <b id="status-sentry">checking…</b></span>
+    <span class="ledger-item ledger-model" id="status-model"></span>
+  </div>
+</header>
+
+<main>
+  <section class="intro">
+    <p class="kicker">Dependency review · real tools · traced in Sentry</p>
+    <h1>An upgrade plan you can audit,<br><span>span by span.</span></h1>
+    <p class="lede">
+      Point PatchTrace at a public repository. A Gemini agent reads the manifest,
+      asks PyPI or npm what is current, asks OSV.dev what is known to be vulnerable,
+      and writes an upgrade order from those answers only. Every model call and
+      every tool call is a span in Sentry, so the plan is never a black box.
+    </p>
+  </section>
+
+  <div class="bench">
+    <section class="panel form-panel" aria-labelledby="run-heading">
+      <div class="panel-head">
+        <h2 id="run-heading">Review a repository</h2>
+        <span class="panel-note">max 8 dependencies per run</span>
+      </div>
+      <form id="run-form">
+        <label for="repo">Public GitHub repository</label>
+        <input id="repo" name="repo" type="text" value="heroku/python-getting-started"
+               autocomplete="off" spellcheck="false" required
+               pattern="[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+"
+               title="owner/repo, for example heroku/python-getting-started">
+        <label for="manifest">Manifest path</label>
+        <input id="manifest" name="manifest" type="text" value="requirements.txt"
+               autocomplete="off" spellcheck="false" required aria-describedby="manifest-hint">
+        <p class="hint" id="manifest-hint">A <code>requirements.txt</code> or a <code>package.json</code>, relative to the repository root.</p>
+
+        <fieldset>
+          <legend>Harness</legend>
+          <div class="harnesses">
+            <label class="harness">
+              <input type="radio" name="harness" value="v1">
+              <span class="harness-name">v1 <small>the first version</small></span>
+              <span class="harness-text">Calls one after another, no cache, and most of each registry response goes back to the model.</span>
+            </label>
+            <label class="harness">
+              <input type="radio" name="harness" value="v2" checked>
+              <span class="harness-name">v2 <small>candidate changes, to be tested</small></span>
+              <span class="harness-text">Duplicates dropped, repeats cached, independent calls in parallel, results trimmed to the fields the plan needs.</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <button type="submit" id="run-button">Run the review</button>
+        <p class="hint" id="run-hint">One run is at most eight model steps. Nothing is cached between runs, and no repository is written to.</p>
+      </form>
+    </section>
+
+    <section class="panel trace-panel" aria-labelledby="trace-heading">
+      <div class="panel-head">
+        <h2 id="trace-heading">What a run looks like in Sentry</h2>
+        <span class="panel-note">schematic, not a recording</span>
+      </div>
+      <ol class="waterfall" aria-label="Shape of one traced run">
+        <li class="span span-agent"><span class="span-name">invoke_agent PatchTrace</span><span class="bar"></span></li>
+        <li class="span span-model"><span class="span-name">chat {model} · tokens, tool calls</span><span class="bar"></span></li>
+        <li class="span span-tool"><span class="span-name">execute_tool fetch_manifest</span><span class="bar"></span></li>
+        <li class="span span-model"><span class="span-name">chat {model}</span><span class="bar"></span></li>
+        <li class="span span-tool"><span class="span-name">execute_tool lookup_package ×n</span><span class="bar"></span></li>
+        <li class="span span-tool"><span class="span-name">execute_tool check_advisories ×n</span><span class="bar"></span></li>
+        <li class="span span-model"><span class="span-name">chat {model} · the plan</span><span class="bar"></span></li>
+      </ol>
+      <ul class="trace-notes">
+        <li><b>Model spans</b> come from Sentry's Google Gen AI integration: prompt, tool definitions, tool calls, model and token usage.</li>
+        <li><b>Agent and tool spans</b> are manual, with <code>app.harness</code>, dependency count, cache hits and failures.</li>
+        <li><b>A failed tool</b> is an error span with a low-cardinality <code>error.type</code>, not a swallowed exception.</li>
+        <li>Model and tool spans are siblings, so model latency never hides a slow registry.</li>
+      </ul>
+      <p class="hint">No durations or token counts are drawn here. Those numbers only exist after a real run, and they belong in Sentry.</p>
+    </section>
+  </div>
+
+  <section class="panel result-panel" aria-labelledby="result-heading">
+    <div class="panel-head">
+      <h2 id="result-heading" tabindex="-1">Upgrade plan</h2>
+      <span class="panel-note" id="result-note">nothing run yet</span>
+    </div>
+    <div id="result">
+      <p class="empty">
+        No plan yet. PatchTrace will not show a sample plan or invented versions:
+        this panel stays empty until a real agent run finishes.
+      </p>
+    </div>
+  </section>
+
+  <section class="notes" aria-label="How it works and what it cannot see">
+    <article>
+      <h3>Three tools, four hosts</h3>
+      <p><code>raw.githubusercontent.com</code> for the manifest, <code>pypi.org</code> or
+      <code>registry.npmjs.org</code> for current versions, <code>api.osv.dev</code> for advisories.
+      The model picks the calls, but a run is bound to the repository you asked about and
+      package tools only accept names that were in its manifest.</p>
+    </article>
+    <article>
+      <h3>What it cannot see</h3>
+      <p>No lockfile, no installed tree, no test suite, no changelog. It reads one manifest
+      and the registries, so a suggestion is a starting point for a maintainer, not a
+      promise that an upgrade is safe.</p>
+    </article>
+    <article>
+      <h3>Why two harnesses</h3>
+      <p>The same task, the same prompt, the same tools. v1 is the honest first version;
+      v2 is a candidate set of changes prepared before any real trace, to be tested
+      against v1 with Sentry traces. Whether it helps is not known yet.
+      No sleeps, no planted errors.</p>
+    </article>
+  </section>
+</main>
+
+<footer>
+  <p>PatchTrace · Python standard library server, Google Gemini, Sentry Agent Tracing.
+  Data from GitHub, PyPI, npm and OSV.dev. Keys live only in server environment variables.</p>
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

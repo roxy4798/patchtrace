@@ -1,0 +1,4 @@
+# The server, tools, parsers and tests are standard library only.
+# These two are needed for a real, traced agent run.
+sentry-sdk==3.1.0
+google-genai==3.9.0

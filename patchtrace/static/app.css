@@ -1,0 +1,213 @@
+/* PatchTrace: a maintainer's workbench, not a SaaS template.
+   Warm paper, ink, one signal orange, ruled ledger lines, serif display. */
+
+:root {
+  --paper: #f3efe4;
+  --card: #fffdf6;
+  --ink: #17202a;
+  --ink-soft: #46525e;
+  --rule: #d9d0ba;
+  --rule-strong: #b9ad8f;
+  /* Control borders need 3:1 against the card (this is 3.98:1);
+     the decorative rules above are only about 2.2:1. */
+  --rule-control: #8a7d5f;
+  --signal: #c14a12;
+  --signal-dark: #9a3a0d;
+  --amber: #f2a65a;
+  --teal: #14665c;
+  --bad: #a3271b;
+  --good: #1c6b3c;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --serif: Georgia, "Iowan Old Style", "Times New Roman", serif;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background-color: var(--paper);
+  background-image:
+    repeating-linear-gradient(0deg, transparent 0 31px, rgba(185, 173, 143, .18) 31px 32px);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.55;
+}
+
+main, .masthead, footer { max-width: 1180px; margin: 0 auto; padding-left: 28px; padding-right: 28px; }
+
+/* Masthead ------------------------------------------------------------- */
+
+.masthead {
+  display: flex; flex-wrap: wrap; gap: 14px 28px;
+  align-items: center; justify-content: space-between;
+  padding-top: 20px; padding-bottom: 16px;
+  border-bottom: 3px double var(--rule-strong);
+}
+.brand {
+  display: flex; align-items: center; gap: 11px;
+  color: var(--ink); text-decoration: none;
+  font-family: var(--serif); font-size: 26px; font-weight: 700; letter-spacing: -.02em;
+}
+.brand em { font-style: normal; color: var(--signal); }
+a:focus-visible { outline: 3px solid var(--signal); outline-offset: 3px; }
+
+.ledger { display: flex; flex-wrap: wrap; gap: 8px 20px; font-family: var(--mono); font-size: 12.5px; }
+.ledger-item { display: inline-flex; align-items: center; gap: 7px; color: var(--ink-soft); }
+.ledger-item b { color: var(--ink); font-weight: 600; }
+.ledger-model { color: var(--ink-soft); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--rule-strong); flex: none; }
+.dot.on { background: var(--good); box-shadow: 0 0 0 3px rgba(28, 107, 60, .16); }
+.dot.off { background: var(--bad); box-shadow: 0 0 0 3px rgba(163, 39, 27, .13); }
+
+/* Intro ---------------------------------------------------------------- */
+
+.intro { padding: 46px 0 30px; max-width: 820px; }
+.kicker {
+  margin: 0 0 14px; font-family: var(--mono); font-size: 12px;
+  letter-spacing: .14em; text-transform: uppercase; color: var(--signal-dark);
+}
+h1 {
+  margin: 0; font-family: var(--serif); font-weight: 700;
+  font-size: clamp(36px, 5.4vw, 58px); line-height: 1.05; letter-spacing: -.025em;
+}
+h1 span { color: var(--signal); }
+.lede { margin: 20px 0 0; font-size: 18px; color: var(--ink-soft); max-width: 68ch; }
+
+/* Panels --------------------------------------------------------------- */
+
+.bench { display: grid; grid-template-columns: minmax(340px, 5fr) 7fr; gap: 22px; align-items: start; }
+.panel {
+  background: var(--card);
+  border: 1px solid var(--rule);
+  border-top: 3px solid var(--ink);
+  border-radius: 4px;
+  padding: 22px 24px 24px;
+  box-shadow: 0 1px 0 rgba(23, 32, 42, .05), 0 14px 30px -24px rgba(23, 32, 42, .45);
+}
+.panel-head {
+  display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline;
+  justify-content: space-between; padding-bottom: 14px; margin-bottom: 18px;
+  border-bottom: 1px solid var(--rule);
+}
+h2 { margin: 0; font-family: var(--serif); font-size: 21px; letter-spacing: -.01em; }
+.panel-note { font-family: var(--mono); font-size: 11.5px; color: var(--ink-soft); }
+
+/* Form ----------------------------------------------------------------- */
+
+label { display: block; font-size: 13px; font-weight: 650; margin: 16px 0 6px; }
+label:first-of-type { margin-top: 0; }
+input[type="text"] {
+  width: 100%; padding: 11px 12px; font-family: var(--mono); font-size: 14.5px;
+  color: var(--ink); background: #fff; border: 1px solid var(--rule-control); border-radius: 3px;
+}
+input[type="text"]:focus { outline: 2px solid var(--signal); outline-offset: 1px; border-color: var(--signal); }
+.hint { margin: 8px 0 0; font-size: 13px; color: var(--ink-soft); }
+code { font-family: var(--mono); font-size: .9em; background: #efe8d6; padding: 1px 5px; border-radius: 3px; overflow-wrap: anywhere; }
+
+fieldset { border: 0; padding: 0; margin: 20px 0 0; }
+legend { font-size: 13px; font-weight: 650; padding: 0; margin-bottom: 8px; }
+.harnesses { display: grid; gap: 10px; }
+.harness {
+  display: block; margin: 0; padding: 13px 15px 13px 40px; position: relative;
+  border: 1px solid var(--rule-control); border-radius: 4px; cursor: pointer; background: #fff;
+  font-weight: 400;
+}
+.harness:hover { border-color: var(--ink-soft); }
+.harness:has(input:checked) { border-color: var(--signal); box-shadow: inset 3px 0 0 var(--signal); background: #fdf6ec; }
+.harness input { position: absolute; left: 14px; top: 15px; width: 18px; height: 18px; accent-color: var(--signal); }
+/* The whole card shows keyboard focus, not just the small radio. */
+.harness:has(input:focus-visible) { outline: 3px solid var(--signal); outline-offset: 2px; }
+.harness input:focus-visible { outline: none; }
+.harness-name { display: block; font-family: var(--mono); font-size: 15px; font-weight: 700; }
+.harness-name small { font-family: var(--sans); font-weight: 500; color: var(--ink-soft); font-size: 12.5px; margin-left: 6px; }
+.harness-text { display: block; margin-top: 3px; font-size: 13.5px; color: var(--ink-soft); }
+
+button {
+  margin-top: 22px; width: 100%; padding: 14px 18px; cursor: pointer;
+  font-family: var(--sans); font-size: 16px; font-weight: 700; letter-spacing: .01em;
+  color: #fff8ef; background: var(--ink); border: 1px solid var(--ink); border-radius: 3px;
+}
+button:hover:not(:disabled) { background: var(--signal-dark); border-color: var(--signal-dark); }
+button:focus-visible { outline: 3px solid var(--signal); outline-offset: 2px; }
+button:disabled { background: var(--ink-soft); border-color: var(--ink-soft); cursor: wait; }
+
+/* Trace schematic ------------------------------------------------------ */
+
+.waterfall { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; }
+.span { display: grid; grid-template-columns: minmax(190px, 44%) 1fr; gap: 14px; align-items: center; }
+.span-name { font-family: var(--mono); font-size: 12px; line-height: 1.4; color: var(--ink-soft); overflow-wrap: break-word; }
+.span-agent .span-name { color: var(--ink); font-weight: 700; }
+.bar { position: relative; height: 13px; background: repeating-linear-gradient(90deg, rgba(185,173,143,.35) 0 1px, transparent 1px 25%); }
+.bar::after {
+  content: ""; position: absolute; top: 1px; bottom: 1px;
+  border-radius: 2px; background: var(--teal);
+}
+.span-agent .bar::after { background: var(--ink); }
+.span-model .bar::after { background: var(--signal); }
+/* Bar positions live here, not in inline styles, so the strict CSP holds. */
+.waterfall li:nth-child(1) .bar::after { left: 0; width: 100%; }
+.waterfall li:nth-child(2) .bar::after { left: 2%; width: 20%; }
+.waterfall li:nth-child(3) .bar::after { left: 23%; width: 10%; }
+.waterfall li:nth-child(4) .bar::after { left: 34%; width: 14%; }
+.waterfall li:nth-child(5) .bar::after { left: 49%; width: 16%; }
+.waterfall li:nth-child(6) .bar::after { left: 66%; width: 12%; }
+.waterfall li:nth-child(7) .bar::after { left: 79%; width: 19%; }
+
+.trace-notes { margin: 20px 0 0; padding: 16px 0 0 18px; border-top: 1px solid var(--rule); color: var(--ink-soft); font-size: 14px; display: grid; gap: 7px; }
+.trace-notes b { color: var(--ink); }
+
+/* Result --------------------------------------------------------------- */
+
+.result-panel { margin-top: 22px; }
+#result-heading { scroll-margin-top: 18px; }
+#result-heading:focus { outline: 3px solid var(--signal); outline-offset: 4px; }
+#result-note { overflow-wrap: anywhere; }
+.empty { margin: 0; color: var(--ink-soft); font-size: 15px; max-width: 72ch; }
+.notice {
+  border-left: 4px solid var(--signal); background: #fdf1e4;
+  padding: 14px 16px; font-size: 15px; overflow-wrap: break-word;
+}
+.notice b { display: block; margin-bottom: 2px; }
+.stats { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 18px; padding: 0; list-style: none; }
+.stats li {
+  font-family: var(--mono); font-size: 12px; color: var(--ink-soft);
+  border: 1px solid var(--rule); border-radius: 999px; padding: 4px 11px; background: #fff;
+}
+.stats b { color: var(--ink); }
+
+.plan { max-width: 92ch; overflow-wrap: break-word; }
+.plan h3 { font-family: var(--serif); font-size: 19px; margin: 26px 0 8px; }
+.plan h3:first-child { margin-top: 0; }
+.plan p, .plan li { color: #2b3641; }
+.plan ul { padding-left: 20px; }
+.plan .table-wrap { overflow-x: auto; margin: 12px 0; }
+.plan table { border-collapse: collapse; width: 100%; font-size: 14px; }
+.plan th, .plan td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+.plan th { font-family: var(--mono); font-size: 11.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-soft); border-bottom: 2px solid var(--ink); }
+
+/* Notes and footer ----------------------------------------------------- */
+
+.notes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 26px; padding: 36px 0 8px; }
+.notes h3 { font-family: var(--serif); font-size: 18px; margin: 0 0 7px; }
+.notes p { margin: 0; font-size: 14.5px; color: var(--ink-soft); }
+footer { padding-top: 26px; padding-bottom: 38px; margin-top: 30px; border-top: 3px double var(--rule-strong); }
+footer p { margin: 0; font-family: var(--mono); font-size: 12px; color: var(--ink-soft); }
+
+@media (max-width: 900px) {
+  .bench, .notes { grid-template-columns: 1fr; }
+  .intro { padding-top: 32px; }
+  .span { grid-template-columns: 1fr; gap: 3px; }
+}
+/* On a phone the page and panel padding together took over a quarter of
+   the width, squeezing the form and the trace names. */
+@media (max-width: 560px) {
+  main, .masthead, footer { padding-left: 20px; padding-right: 20px; }
+  .panel { padding: 20px 18px 22px; }
+}
+/* 16px keeps phone browsers from zooming in when a field is tapped. */
+@media (pointer: coarse) {
+  input[type="text"] { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

@@ -188,6 +188,14 @@ message.
 Parallel tool calls run inside a copied context, so their spans stay siblings
 under `invoke_agent` instead of floating into traces of their own.
 
+Each run opens its own isolation scope and calls `sentry_sdk.new_trace()`
+before the `invoke_agent` span. This standard-library server has no framework
+integration to reset the propagation context per request, and without that
+explicit boundary every run in one process shares a trace id. The root span
+also carries `app.run_id`: on the server that is the run guard's id, the same
+value the HTTP response returns; a command-line or direct run makes one id in
+`run_agent` and returns it in the result.
+
 Conversation grouping uses the browser's own session id when there is one.
 The command line script has no session, so it omits the id rather than
 deriving one from a trace, which is what Sentry's documentation asks for. In

@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextvars
 import json
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -273,11 +274,17 @@ def run_agent(
     harness: str,
     session_id: str | None = None,
     *,
+    run_id: str | None = None,
     client=None,
     runner: ToolRunner | None = None,
     model: str | None = None,
 ) -> dict:
     harness = validate_harness(harness)
+    # One id for one logical execution. The server's RunGuard makes it and
+    # passes it in, so the HTTP response and the invoke_agent span name the
+    # same run; a command-line or direct call has no guard, so the id is
+    # made here once and returned in the result beside the span attribute.
+    run_id = run_id or uuid.uuid4().hex
     settings = get_settings()
     model = model or settings.model
     runner = runner or ToolRunner(repo, manifest_path, harness)
@@ -305,7 +312,8 @@ def run_agent(
         types = genai_types
 
     tracing.init_sentry()
-    tracing.set_conversation(session_id)
+    # The session id is attached inside start_run_span, in the run's own
+    # scope, so it cannot outlive the run on a reused thread.
 
     task = (
         f"Review the dependencies of the public GitHub repository "
@@ -336,10 +344,12 @@ def run_agent(
         "gen_ai.tool.definitions": json.dumps(tool_definitions()),
         "gen_ai.input.messages": tracing.messages_json("user", task),
         "app.harness": harness,
+        "app.run_id": run_id,
         "app.repo": runner.repo,
         "app.manifest_path": runner.manifest_path,
     }
-    with tracing.start_span(f"invoke_agent {AGENT_NAME}", attributes) as span:
+    with tracing.start_run_span(f"invoke_agent {AGENT_NAME}", attributes,
+                                session_id=session_id) as span:
         try:
             for step in range(1, MAX_MODEL_STEPS + 1):
                 try:
@@ -414,6 +424,7 @@ def run_agent(
         span.set_attribute("app.model_steps", len(steps))
 
     return {
+        "run_id": run_id,
         "repo": runner.repo,
         "manifest_path": runner.manifest_path,
         "harness": harness,

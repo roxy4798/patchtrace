@@ -357,7 +357,11 @@ class Handler(BaseHTTPRequestHandler):
                     "code": "run_not_started", **stamp})
                 return
             try:
-                result = run_agent(repo, manifest_path, harness, session_id=session_id)
+                # The guard's id, not a second one: the response stamp below
+                # (which wins in the dict merge) and the invoke_agent span's
+                # app.run_id are the same value by construction.
+                result = run_agent(repo, manifest_path, harness,
+                                   session_id=session_id, run_id=entry["run_id"])
             except NotConfigured as exc:
                 GUARD.release(key)
                 settled = True

@@ -162,15 +162,16 @@ class RunEndpointTests(unittest.TestCase):
         self.agent.start()
         self.addCleanup(self.agent.stop)
 
-    def fake_agent(self, repo, manifest_path, harness, session_id=None):
+    def fake_agent(self, repo, manifest_path, harness, session_id=None, run_id=None):
         self.calls["n"] += 1
+        self.calls.setdefault("run_ids", []).append(run_id)
         if self.gate is not None:
             self.gate[0].set()          # the run has started
             self.gate[1].wait(10)       # hold the slot until the test lets go
         if self.failure:
             raise self.failure
-        return {"repo": repo, "manifest_path": manifest_path, "harness": harness,
-                "plan_markdown": "stand-in", "tool_calls": 0}
+        return {"run_id": run_id, "repo": repo, "manifest_path": manifest_path,
+                "harness": harness, "plan_markdown": "stand-in", "tool_calls": 0}
 
     def post(self, key=KEY, harness="v1", content_type="application/json"):
         request = urllib.request.Request(
@@ -206,6 +207,8 @@ class RunEndpointTests(unittest.TestCase):
         thread.join(10)
         self.assertEqual(first["code"], 200)
         self.assertEqual(body["run_id"], first["body"]["run_id"])
+        # The guard made the id and handed that same id to the agent.
+        self.assertEqual(self.calls["run_ids"], [first["body"]["run_id"]])
         self.assertIn("started_at", first["body"])
         self.assertIn("completed_at", first["body"])
 

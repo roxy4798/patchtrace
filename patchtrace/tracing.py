@@ -18,7 +18,8 @@ Two layers, both from Sentry's own Python documentation:
 
 Verified against sentry-sdk 3.1.0 as installed: ``start_span(name=...,
 attributes={...})``, ``span.set_attribute``, ``span.status = "error"``,
-and the integration's provider name ``gcp.gemini``. In 3.1.0
+``isolation_scope()``, ``new_trace()``, and the integration's provider
+name ``gcp.gemini``. In 3.1.0
 ``set_conversation_id`` lives at ``sentry_sdk.ai.set_conversation_id``
 rather than on the top-level module, so it is looked up with ``getattr``
 and skipped if a future SDK moves it again.
@@ -132,6 +133,37 @@ def start_span(name: str, attributes: dict):
         return
     with sentry_sdk.start_span(name=name, attributes=attributes) as span:
         yield span
+
+
+@contextlib.contextmanager
+def start_run_span(name: str, attributes: dict, session_id: str | None = None):
+    """The root span of one run, in a trace of its own.
+
+    A root span takes its trace id from the scope's propagation context,
+    and nothing in the SDK resets that context when a span ends. Web
+    framework integrations reset it per request; this standard-library
+    server has no such integration, and the SDK's default threading
+    integration forks the main thread's scopes -- propagation context
+    object included -- into every request thread. Without an explicit
+    boundary every run in the process therefore shares one trace id,
+    which is what the first two real runs did.
+
+    So each run gets a forked isolation scope, so run data such as the
+    conversation id cannot leak back into the thread that served it, and
+    ``new_trace()`` inside it, because forking alone keeps the same
+    propagation context. There is no Sentry in the browser and no
+    incoming trace to continue, so a fresh trace per run is the honest
+    boundary; the conversation id still groups runs from one tab.
+    """
+    sentry_sdk = _sentry() if _state["initialised"] else None
+    if sentry_sdk is None:
+        yield _NoopSpan()
+        return
+    with sentry_sdk.isolation_scope():
+        sentry_sdk.new_trace()
+        set_conversation(session_id)
+        with sentry_sdk.start_span(name=name, attributes=attributes) as span:
+            yield span
 
 
 def mark_error(span, code: str, message: str) -> None:

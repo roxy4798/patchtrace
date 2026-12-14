@@ -104,6 +104,10 @@ class OsvPolicyTests(unittest.TestCase):
         def fetcher(url, *, timeout, max_bytes, json_body=None, accept="application/json"):
             if "raw.githubusercontent.com" in url:
                 return MANIFEST
+            if "api.github.com" in url:
+                # Commit resolving is one attempt and may fail; it is not
+                # the registry call this test counts.
+                raise ToolError("http_403", "Upstream answered HTTP 403.")
             calls["n"] += 1
             raise ToolError("http_429", "Upstream answered HTTP 429.")
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import signal
 import threading
 import time
 import uuid
@@ -31,7 +32,7 @@ from pathlib import Path
 
 from . import tracing
 from .agent import AgentError, NotConfigured, run_agent
-from .config import get_settings, sdk_available
+from .config import deployment_commit, get_settings, sdk_available
 from .security import (
     RateLimiter,
     ValidationError,
@@ -43,9 +44,18 @@ from .security import (
 )
 
 STATIC = Path(__file__).parent / "static"
+# An exact allowlist, never a directory join with the request path, so no
+# spelling of ".." can reach a file that is not named here. data.js is the
+# one recorded-evidence source the Studio loads; fonts are local Geist.
 STATIC_FILES = {
     "/static/app.css": ("app.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/run-client.js": ("run-client.js", "text/javascript; charset=utf-8"),
+    "/static/data.js": ("data.js", "text/javascript; charset=utf-8"),
+    "/static/fonts/Geist-Variable.woff2":
+        ("fonts/Geist-Variable.woff2", "font/woff2"),
+    "/static/fonts/GeistMono-Variable.woff2":
+        ("fonts/GeistMono-Variable.woff2", "font/woff2"),
 }
 MAX_BODY_BYTES = 8 * 1024
 
@@ -176,9 +186,17 @@ def status_payload() -> dict:
         sentry_label = "DSN set, SDK missing"
     else:
         sentry_label = "configured"
+    commit = deployment_commit()
     return {
         "model": settings.model,
         "run_in_progress": GUARD.run_in_progress,
+        # Which code this process is, when the platform says so. Null
+        # locally and on a non-GitHub deploy; see config.deployment_commit.
+        # This is the platform's statement, not a hash computed here.
+        "deployment": {
+            "commit_sha": commit,
+            "source": "RAILWAY_GIT_COMMIT_SHA" if commit else None,
+        },
         "gemini": {
             "configured": bool(settings.gemini_configured and gemini_sdk),
             "sdk_installed": gemini_sdk,
@@ -196,6 +214,11 @@ def status_payload() -> dict:
 class Handler(BaseHTTPRequestHandler):
     server_version = "PatchTrace/1.0"
     protocol_version = "HTTP/1.1"
+    # Socket timeout for reading a request and writing an answer, so a
+    # client that drips a body or holds a keep-alive open cannot keep a
+    # thread for ever. A run itself is not socket work and has its own
+    # deadline in agent.py.
+    timeout = 30
 
     # -- responses ---------------------------------------------------------
 
@@ -208,8 +231,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; base-uri 'none'; "
-            "form-action 'self'; frame-ancestors 'none'",
+            # Scripts, fonts and the API are same-origin only. Inline
+            # styles are allowed because the graph positions every node
+            # with a style attribute; inline script is not, and the page
+            # has none. data: images cover the empty favicon.
+            "default-src 'self'; script-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; font-src 'self'; "
+            "connect-src 'self'; img-src 'self' data:; object-src 'none'; "
+            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         )
         for name, value in (extra_headers or {}).items():
             self.send_header(name, value)
@@ -222,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
             code,
             json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             "application/json; charset=utf-8",
-            extra_headers,
+            {"Cache-Control": "no-store", **(extra_headers or {})},
         )
 
     def log_message(self, fmt, *args):  # noqa: A002 - stdlib signature
@@ -394,6 +423,13 @@ def main() -> None:
     print(f"PatchTrace on http://0.0.0.0:{server.server_address[1]}")
     print(f"  Gemini: {status['gemini']['label']}   Sentry: {status['sentry']['label']}")
     print(f"  Model:  {status['model']}")
+    # Railway stops a service with SIGTERM, whose default action would
+    # skip the Sentry flush below. shutdown() must come from another
+    # thread than serve_forever, hence the small thread. A run in flight
+    # is a daemon thread and can still be cut by the platform's own grace
+    # period; this only makes the ordinary stop clean.
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(
+        target=server.shutdown, daemon=True).start())
     try:
         server.serve_forever()
     except KeyboardInterrupt:

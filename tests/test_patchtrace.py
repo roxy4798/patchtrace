@@ -488,7 +488,7 @@ class ReliabilityTests(unittest.TestCase):
     def test_ui_never_calls_a_lost_connection_no_run(self):
         script = (Path(__file__).resolve().parent.parent
                   / "patchtrace" / "static" / "app.js").read_text()
-        self.assertIn("outcome unknown", script)
+        self.assertIn("outcome unknown", script.lower())
         self.assertNotIn("nothing was run", script)
 
 
@@ -561,7 +561,7 @@ class ServerWithoutKeysTests(unittest.TestCase):
         code, page = self.request("/")
         self.assertEqual(code, 200)
         self.assertIn("Patch", page)
-        self.assertIn("schematic, not a recording", page)
+        self.assertIn("not a timeline", page)  # Studio: logical graph, never a timeline
         code, body = self.request("/api/status")
         status = json.loads(body)
         self.assertEqual(code, 200)

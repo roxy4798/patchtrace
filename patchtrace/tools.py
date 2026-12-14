@@ -24,10 +24,13 @@ invented errors, no artificial payloads.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 from .manifests import parse_manifest
@@ -67,6 +70,12 @@ OSV_BACKOFFS = (0.5, 1.0)  # after attempt 1, after attempt 2; 3 attempts max
 # call, never something to retry into. 4xx, bad JSON and validation errors
 # are not retried either.
 _TRANSIENT = {"timeout", "network_error", "http_500", "http_502", "http_503", "http_504"}
+# Resolving HEAD is provenance, not the run itself: one short attempt in
+# both harnesses, and a failure falls back to HEAD, labelled as unpinned.
+# Unauthenticated GitHub API calls are rate limited per address, so this
+# must never be able to fail a run that would otherwise work.
+COMMIT_RESOLVE_TIMEOUT_SECONDS = 5.0
+_COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 TOOL_DESCRIPTIONS = {
     "fetch_manifest": (
@@ -315,6 +324,17 @@ class ToolRunner:
         self.failures = 0
         self.retries = 0
         self._lock = threading.Lock()
+        # Set by the agent loop: one monotonic deadline for the whole run.
+        # Every fetch shrinks its own timeout to what is left, so a slow
+        # upstream near the end cannot push the run past the deadline by
+        # a whole timeout of its own.
+        self.deadline: float | None = None
+        # What the manifest actually was (commit, content hash, time),
+        # and the tool facts a finished plan is checked against. Both are
+        # recorded from real tool results, never from the model.
+        self.provenance: dict | None = None
+        self.facts: dict = {"dependencies": [], "lookups": {}, "advisories": {},
+                            "sources": [], "failures": []}
 
     @property
     def dependency_count(self) -> int:
@@ -336,10 +356,11 @@ class ToolRunner:
             timeout = TIMEOUTS[self.harness]
             backoffs = (0.4,) if self.harness == "v2" else ()
         for attempt in range(len(backoffs) + 1):
+            attempt_timeout = self._bounded(timeout)
             try:
                 return self.fetcher(
                     url,
-                    timeout=timeout,
+                    timeout=attempt_timeout,
                     max_bytes=max_bytes,
                     json_body=json_body,
                     accept=accept,
@@ -349,8 +370,22 @@ class ToolRunner:
                     raise
                 with self._lock:
                     self.retries += 1
-                time.sleep(backoffs[attempt])  # retry backoff, not a delay for show
+                # Retry backoff, not a delay for show, and never past the
+                # run deadline: _bounded raises on the next attempt.
+                nap = backoffs[attempt]
+                if self.deadline is not None:
+                    nap = min(nap, max(0.0, self.deadline - time.monotonic()))
+                time.sleep(nap)
         raise ToolError("network_error", "Upstream request failed.")  # pragma: no cover
+
+    def _bounded(self, timeout: float) -> float:
+        """One fetch timeout, shrunk to the run deadline when there is one."""
+        if self.deadline is None:
+            return timeout
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolError("run_deadline", "The run reached its time limit.")
+        return min(timeout, remaining)
 
     def _fetch_json(self, url: str, *, max_bytes: int, json_body=None,
                     osv: bool = False) -> dict:
@@ -393,12 +428,29 @@ class ToolRunner:
                 "This run is bound to the repository and manifest the person asked about.",
             )
         # HEAD lets GitHub resolve the default branch; we never guess a
-        # branch name and the model cannot supply a ref.
+        # branch name and the model cannot supply a ref. But HEAD moves,
+        # so a run that only says HEAD cannot be checked later against
+        # the same file. Resolve it to one commit first and read the
+        # manifest at that commit. If resolving fails for any reason the
+        # run still works, and the provenance says plainly that it was
+        # not pinned. The content hash is recorded either way, so the
+        # exact bytes reviewed are always known.
+        commit = self._resolve_commit()
+        ref = commit or "HEAD"
         url = (
             "https://raw.githubusercontent.com/"
-            f"{quote(self.repo, safe='/')}/HEAD/{quote(self.manifest_path, safe='/')}"
+            f"{quote(self.repo, safe='/')}/{ref}/{quote(self.manifest_path, safe='/')}"
         )
         raw = self._fetch(url, max_bytes=MANIFEST_MAX_BYTES, accept="text/plain")
+        self.provenance = {
+            "ref_requested": "HEAD",
+            "commit_sha": commit,
+            "pinned": commit is not None,
+            "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "manifest_bytes": len(raw),
+            "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds")
+                          .replace("+00:00", "Z"),
+        }
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -409,6 +461,7 @@ class ToolRunner:
             "source": "raw.githubusercontent.com",
             "repo": self.repo,
             "manifest_path": self.manifest_path,
+            "provenance": self.provenance,
             **parsed,
         }
         if self.harness == "v1":
@@ -416,6 +469,33 @@ class ToolRunner:
             # parse, because that felt helpful at the time.
             result["raw_text"] = _clip(text, 4_000)
         return enforce_budget(result, self.harness)
+
+    def _resolve_commit(self) -> str | None:
+        """HEAD as one commit SHA, or None. Never raises for an upstream.
+
+        ``GET /repos/{owner}/{repo}/commits/HEAD`` with the
+        ``application/vnd.github.sha`` media type answers with just the
+        SHA-1 hash (docs.github.com, REST commits). The repository is
+        already validated and bound to this run, and the answer is only
+        accepted as 40 plain hex characters, so nothing upstream sends
+        can become part of a URL beyond that.
+        """
+        try:
+            raw = self.fetcher(
+                f"https://api.github.com/repos/{quote(self.repo, safe='/')}/commits/HEAD",
+                timeout=self._bounded(COMMIT_RESOLVE_TIMEOUT_SECONDS),
+                max_bytes=1024,
+                accept="application/vnd.github.sha",
+            )
+        except ToolError as exc:
+            if exc.code == "run_deadline":
+                raise
+            return None
+        try:
+            sha = raw.decode("ascii").strip().lower()
+        except UnicodeDecodeError:
+            return None
+        return sha if _COMMIT_SHA.match(sha) else None
 
     def lookup_package(self, ecosystem: object, name: object) -> dict:
         ecosystem = validate_ecosystem(ecosystem)
@@ -475,12 +555,69 @@ class ToolRunner:
         except ValidationError as exc:
             with self._lock:
                 self.failures += 1
+            self._record_failure(name, args, "invalid_arguments")
             raise ToolError("invalid_arguments", str(exc)) from None
-        except ToolError:
+        except ToolError as exc:
             with self._lock:
                 self.failures += 1
+            self._record_failure(name, args, exc.code)
             raise
+        self._record_facts(name, result)
         if self.harness == "v2":
             with self._lock:
                 self._cache[key] = dict(result)
         return ToolOutcome(result=result)
+
+    # -- facts for the plan check ------------------------------------------
+
+    def _record_failure(self, name: str, args: dict, code: str) -> None:
+        with self._lock:
+            self.facts["failures"].append({
+                "tool": name[:60], "code": code,
+                "name": args.get("name") if isinstance(args.get("name"), str) else None,
+            })
+
+    def _record_facts(self, name: str, result: dict) -> None:
+        """Keep the checkable part of one real tool result.
+
+        This is the record ``plan_check`` reads. It is built here, from
+        what the tools returned, so a plan can be compared with its own
+        sources instead of with a second round of network calls.
+        """
+        with self._lock:
+            source = result.get("source")
+            if isinstance(source, str) and source not in self.facts["sources"]:
+                self.facts["sources"].append(source)
+            if name == "fetch_manifest" and self.manifest:
+                self.facts["dependencies"] = [
+                    {"name": d["name"], "declared": d["declared"],
+                     "check_version": d.get("check_version")}
+                    for d in self.manifest["dependencies"]
+                ]
+                self.facts["ecosystem"] = self.manifest["ecosystem"]
+            elif name == "lookup_package" and isinstance(result.get("name"), str):
+                self.facts["lookups"][result["name"]] = {
+                    "latest_version": result.get("latest_version"),
+                    "source": source,
+                }
+            elif name == "check_advisories" and isinstance(result.get("name"), str):
+                self.facts["advisories"][result["name"]] = {
+                    "status": result.get("advisory_status"),
+                    "count": result.get("advisory_count"),
+                    "version_checked": result.get("version_checked"),
+                    "ids_shown": [a["id"] for a in result.get("advisories") or []
+                                  if isinstance(a, dict) and a.get("id")],
+                    "fixed_in": sorted({v for a in result.get("advisories") or []
+                                        if isinstance(a, dict)
+                                        for v in a.get("fixed_in") or []}),
+                    # The advisories the tool actually showed, id, summary
+                    # and fixed versions only, so the response can name
+                    # them without a second OSV round. Capped upstream in
+                    # shape_osv; "shown" sits next to the real count.
+                    "shown": result.get("advisories_shown"),
+                    "advisories": [
+                        {"id": a.get("id"), "summary": a.get("summary"),
+                         "fixed_in": list(a.get("fixed_in") or [])}
+                        for a in result.get("advisories") or []
+                        if isinstance(a, dict) and a.get("id")],
+                }

@@ -1,4 +1,4 @@
-"""Run the real front-end script under Node, when Node is there.
+"""Run the real live run client under Node, when Node is there.
 
 The scenarios live in tests/test_app_js.js and can also be run on their own
 with ``node tests/test_app_js.js``. Node is a test tool only: the application

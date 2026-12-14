@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 from dataclasses import dataclass
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -63,6 +64,23 @@ def get_settings(env: dict | None = None) -> Settings:
         model=model,
         port=port,
     )
+
+
+_COMMIT_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def deployment_commit(env: dict | None = None) -> str | None:
+    """The commit Railway says triggered this deployment, or None.
+
+    Railway provides ``RAILWAY_GIT_COMMIT_SHA`` only when the deploy came
+    from a GitHub trigger (docs.railway.com/variables/reference), so a
+    local run or a CLI deploy honestly has no value here. Anything that
+    is not one plain 40 character SHA is treated as absent, because this
+    string is shown on a public status endpoint.
+    """
+    env = os.environ if env is None else env
+    value = _clean(env.get("RAILWAY_GIT_COMMIT_SHA"))
+    return value.lower() if value and _COMMIT_SHA.match(value) else None
 
 
 def sdk_available(module: str) -> bool:

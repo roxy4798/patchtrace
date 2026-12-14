@@ -30,6 +30,10 @@ from urllib.parse import urlsplit
 ALLOWED_HOSTS = frozenset(
     {
         "raw.githubusercontent.com",
+        # Only to resolve HEAD to one commit SHA before the manifest is
+        # read (see tools.ToolRunner._resolve_commit). Same rules as the
+        # rest: https, no credentials, no custom port, bounded answer.
+        "api.github.com",
         "pypi.org",
         "registry.npmjs.org",
         "api.osv.dev",
@@ -220,14 +224,31 @@ def _default_opener():
     return urllib.request.build_opener(_AllowlistRedirectHandler())
 
 
-def read_limited(stream, max_bytes: int) -> bytes:
-    data = stream.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ToolError(
-            "response_too_large",
-            f"Response exceeded the {max_bytes} byte limit and was dropped.",
-        )
-    return data
+def read_limited(stream, max_bytes: int, deadline: float | None = None,
+                 clock=time.monotonic) -> bytes:
+    """Read at most ``max_bytes``, and finish by ``deadline`` if given.
+
+    A socket timeout is per blocking operation, so a server dripping one
+    byte just inside every timeout could hold a tool call far past its
+    stated limit. Reading in chunks against one deadline closes that:
+    the check runs between chunks, so one blocked read can still last up
+    to the socket timeout, but the whole body cannot creep past it.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if deadline is not None and clock() >= deadline:
+            raise ToolError("timeout", "Upstream response did not finish in time.")
+        chunk = stream.read(min(64 * 1024, max_bytes + 1 - total))
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise ToolError(
+                "response_too_large",
+                f"Response exceeded the {max_bytes} byte limit and was dropped.",
+            )
 
 
 def fetch_bytes(
@@ -257,6 +278,9 @@ def fetch_bytes(
         method = "POST"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     opener = opener or _default_opener()
+    # One deadline for the whole request, not one per socket operation:
+    # ``timeout`` now bounds connect plus body together.
+    deadline = time.monotonic() + timeout
     try:
         with opener.open(request, timeout=timeout) as response:
             # A redirect chain could still land somewhere unexpected if a
@@ -270,7 +294,7 @@ def fetch_bytes(
                     "response_too_large",
                     f"Response declared {declared} bytes, over the {max_bytes} byte limit.",
                 )
-            return read_limited(response, max_bytes)
+            return read_limited(response, max_bytes, deadline=deadline)
     except ToolError:
         raise
     except urllib.error.HTTPError as exc:

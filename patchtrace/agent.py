@@ -23,12 +23,32 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import AGENT_NAME, tracing
+from .plan_check import check_plan
 from .config import get_settings
-from .security import ToolError, redact, validate_harness
+from .security import ToolError, normalize_name, redact, validate_harness
 from .tools import TOOL_DESCRIPTIONS, ToolRunner
 
 MAX_MODEL_STEPS = 8
 MAX_PARALLEL_TOOLS = 4
+# Bounded execution, added 2026-12-14 after the locked pair and the demo,
+# so no historical number was measured under these limits. The Google Gen
+# AI SDK sets no request timeout of its own (checked in the installed
+# 3.9.0: an unset HttpOptions.timeout reaches httpx as None), so one hung
+# model call used to hold the server's only run slot until a restart.
+# Observed real model calls were under two seconds; sixty is generous.
+MODEL_TIMEOUT_SECONDS = 60.0
+# One cooperative deadline for the whole run, checked before every model
+# call and tool batch, with each call's own timeout shrunk to what is
+# left. Railway can close a request after five minutes without data, and
+# a cold start already ate about 32 seconds before one real run began, so
+# the run itself stops at four minutes and answers with a named error
+# instead of being cut off silently. A legitimately slow run can hit
+# this; that is the stated trade.
+RUN_DEADLINE_SECONDS = 240.0
+# Eight dependencies need at most 17 calls in the required order. The
+# model may retry a failure, but it may not ask for unbounded work in one
+# batch or across a run, which the step limit alone never prevented.
+MAX_TOOL_CALLS_REQUESTED = 40
 V2_MAX_OUTPUT_TOKENS = 2_400
 TEMPERATURE = 0.2
 
@@ -162,6 +182,7 @@ def _execute_one(call: ToolCall, runner: ToolRunner, harness: str, model: str) -
         "app.harness": harness,
     }
     with tracing.start_span(f"execute_tool {call.name}", attributes) as span:
+        call_started = time.monotonic()
         try:
             outcome = runner.execute(call.name, call.args)
         except ToolError as exc:
@@ -182,55 +203,181 @@ def _execute_one(call: ToolCall, runner: ToolRunner, harness: str, model: str) -
             }
             if call.name == "check_advisories":
                 failed["advisory_status"] = "not_checked"
-            return failed
+            return failed, {"status": "error", "error_code": exc.code,
+                            "cache_hit": False,
+                            "duration_seconds": time.monotonic() - call_started}
         span.set_attribute("app.tool.failed", False)
         span.set_attribute("app.tool.cache_hit", outcome.cache_hit)
         span.set_attribute(
             "gen_ai.tool.call.result",
             redact(json.dumps(outcome.result, ensure_ascii=False)),
         )
-        return outcome.result
+        return outcome.result, {"status": "ok", "error_code": None,
+                                "cache_hit": bool(outcome.cache_hit),
+                                "duration_seconds": time.monotonic() - call_started}
+
+
+# What one executed call may say in the HTTP response. An allowlist, so a
+# v1 registry payload (descriptions, readmes) never rides back to the page
+# just because the graph needs a version number.
+_RESULT_FIELDS = ("source", "ecosystem", "name", "latest_version",
+                  "version_checked", "advisory_status", "advisory_count",
+                  "advisories_shown", "total_found", "truncated",
+                  "result_truncated")
+_ARGUMENT_FIELDS = ("repo", "manifest_path", "ecosystem", "name", "version")
+
+
+def _call_record(call: ToolCall, step: int | None, result: dict, meta: dict) -> dict:
+    """One executed tool call as response evidence, from the call itself.
+
+    The duration was measured in this process around the execution. It is
+    a length, never a position: no start offset is recorded or implied,
+    and parallel calls keep request order here, not finish order.
+    """
+    summary = {}
+    if meta["status"] == "ok" and isinstance(result, dict):
+        for key in _RESULT_FIELDS:
+            value = result.get(key)
+            if isinstance(value, str):
+                summary[key] = redact(value)[:300]
+            elif isinstance(value, (int, bool)) or value is None and key in result:
+                summary[key] = value
+        if isinstance(result.get("dependencies"), list):
+            summary["dependency_count"] = len(result["dependencies"])
+    subject = call.args.get("name")
+    return {
+        "tool": redact(call.name)[:60],
+        "requested_at_step": step,
+        "subject": redact(subject)[:214]
+                   if call.name in ("lookup_package", "check_advisories")
+                   and isinstance(subject, str) else None,
+        "arguments": {key: redact(call.args[key])[:200]
+                      for key in _ARGUMENT_FIELDS
+                      if isinstance(call.args.get(key), str)},
+        "status": meta["status"],
+        "error_code": meta["error_code"],
+        "cache_hit": meta["cache_hit"],
+        "duration_seconds": round(meta["duration_seconds"], 6),
+        "result": summary,
+    }
 
 
 def execute_tool_calls(
-    calls: list[ToolCall], runner: ToolRunner, harness: str, model: str
+    calls: list[ToolCall], runner: ToolRunner, harness: str, model: str,
+    *, step: int | None = None, records: list[dict] | None = None,
 ) -> list[dict]:
-    """Run one batch of model-requested calls, results in request order."""
-    if harness == "v1" or len(calls) < 2:
-        runner.note_requested(len(calls))
-        return [_execute_one(call, runner, harness, model) for call in calls]
-    if any(call.name == "fetch_manifest" for call in calls):
-        # Package tools depend on the manifest, so a batch holding it is
-        # not independent calls. In parallel the lookups raced the
-        # manifest fetch and failed with manifest_not_fetched where v1,
-        # in request order, succeeded. Same order as v1 here; the v2
-        # cache still serves any repeat inside the batch.
-        runner.note_requested(len(calls))
-        return [_execute_one(call, runner, harness, model) for call in calls]
+    """Run one batch of model-requested calls, results in request order.
 
-    # v2: identical calls in the same batch are executed once.
-    unique: dict[str, ToolCall] = {}
-    for call in calls:
-        unique.setdefault(call.key, call)
-    runner.note_requested(len(calls), deduped=len(calls) - len(unique))
-    ordered = list(unique.values())
-    results: dict[str, dict] = {}
-    if len(ordered) == 1:
-        results[ordered[0].key] = _execute_one(ordered[0], runner, harness, model)
+    ``records``, when given, collects one evidence record per call that
+    reached execution (cache hits included, v2 batch duplicates not, which
+    matches the ``tool_calls`` counter), in request order.
+    """
+    if harness == "v1" or len(calls) < 2 or any(
+            call.name == "fetch_manifest" for call in calls):
+        # A batch holding the manifest is not independent calls: in
+        # parallel the lookups raced the manifest fetch and failed with
+        # manifest_not_fetched where v1, in request order, succeeded.
+        # Same order as v1 here; the v2 cache still serves any repeat.
+        runner.note_requested(len(calls))
+        executed = list(calls)
+        outcomes = [_execute_one(call, runner, harness, model) for call in executed]
+        results = [result for result, _ in outcomes]
     else:
-        # copy_context keeps the active Sentry span as the parent, so
-        # parallel tool spans stay siblings under invoke_agent instead of
-        # floating off into their own traces.
-        contexts = [contextvars.copy_context() for _ in ordered]
-        with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_TOOLS, len(ordered))) as pool:
-            futures = [
-                pool.submit(ctx.run, _execute_one, call, runner, harness, model)
-                for ctx, call in zip(contexts, ordered)
-            ]
-            for call, future in zip(ordered, futures):
-                results[call.key] = future.result()
-    return [results[call.key] for call in calls]
+        # v2: identical calls in the same batch are executed once.
+        unique: dict[str, ToolCall] = {}
+        for call in calls:
+            unique.setdefault(call.key, call)
+        runner.note_requested(len(calls), deduped=len(calls) - len(unique))
+        executed = list(unique.values())
+        if len(executed) == 1:
+            outcomes = [_execute_one(executed[0], runner, harness, model)]
+        else:
+            # copy_context keeps the active Sentry span as the parent, so
+            # parallel tool spans stay siblings under invoke_agent instead of
+            # floating off into their own traces.
+            contexts = [contextvars.copy_context() for _ in executed]
+            with ThreadPoolExecutor(
+                    max_workers=min(MAX_PARALLEL_TOOLS, len(executed))) as pool:
+                futures = [
+                    pool.submit(ctx.run, _execute_one, call, runner, harness, model)
+                    for ctx, call in zip(contexts, executed)
+                ]
+                outcomes = [future.result() for future in futures]
+        by_key = {call.key: result for call, (result, _) in zip(executed, outcomes)}
+        results = [by_key[call.key] for call in calls]
+    if records is not None:
+        records.extend(_call_record(call, step, result, meta)
+                       for call, (result, meta) in zip(executed, outcomes))
+    return results
 
+
+def _text(value, limit: int):
+    """Upstream/manifest text for the response: redacted and bounded.
+
+    A public manifest or registry can carry a secret-shaped string or a
+    name thousands of characters long (package.json names are not
+    validated by the parser); neither may ride into the HTTP response
+    whole, exactly as _call_record already treats call fields.
+    """
+    return redact(value)[:limit] if isinstance(value, str) else None
+
+
+def _execution(runner, records: list[dict]) -> dict:
+    """Structured evidence of this run, assembled from tool facts only.
+
+    Dependencies come from the manifest the tool parsed, latest versions
+    from the registry answers, advisories from the OSV answers. A lookup
+    or check that failed or was never made stays null / not_checked; the
+    model plan is never a source here, and no relationship between
+    packages, severity or risk score exists to report.
+    """
+    manifest = getattr(runner, "manifest", None) or {}
+    facts = runner.facts
+    ecosystem = manifest.get("ecosystem")
+    lookups = {normalize_name(ecosystem or "PyPI", k): v
+               for k, v in (facts.get("lookups") or {}).items()}
+    advisories = {normalize_name(ecosystem or "PyPI", k): v
+                  for k, v in (facts.get("advisories") or {}).items()}
+    dependencies = []
+    for dep in manifest.get("dependencies") or []:
+        key = normalize_name(ecosystem or "PyPI", dep["name"])
+        lookup = lookups.get(key) or {}
+        advisory = advisories.get(key)
+        dependencies.append({
+            "name": _text(dep["name"], 214), "declared": _text(dep["declared"], 200),
+            "check_version": _text(dep.get("check_version"), 64),
+            "pinned": dep.get("pinned"), "group": _text(dep.get("group"), 40),
+            "latest_version": _text(lookup.get("latest_version"), 64),
+            "lookup_source": _text(lookup.get("source"), 60),
+            # not_checked covers both "the call failed" and "no call was
+            # made"; the tool call records say which, this field never
+            # upgrades either into a result.
+            "advisory_status": advisory["status"] if advisory else "not_checked",
+            "advisory_count": advisory.get("count") if advisory else None,
+            "advisories_shown": advisory.get("shown") if advisory else None,
+            "version_checked": _text(advisory.get("version_checked"), 64) if advisory else None,
+            "advisories": [
+                {"id": _text(a.get("id"), 80), "summary": _text(a.get("summary"), 300),
+                 "fixed_in": [_text(v, 64) for v in (a.get("fixed_in") or [])[:5]
+                              if isinstance(v, str)]}
+                for a in (advisory.get("advisories") or [])[:10]
+                if isinstance(a, dict)] if advisory else [],
+        })
+    return {
+        "ecosystem": ecosystem,
+        "manifest": {"total_found": manifest.get("total_found"),
+                     "truncated": manifest.get("truncated"),
+                     "skipped": [_text(x, 200) for x in (manifest.get("skipped") or [])[:8]
+                                 if isinstance(x, str)]} if manifest else None,
+        "dependencies": dependencies,
+        "tool_calls": records,
+        "sources": [_text(x, 60) for x in (facts.get("sources") or [])
+                    if isinstance(x, str)],
+        "note": ("Tool and model durations were measured in this process "
+                 "around each call. They are lengths, not positions: no "
+                 "start offset is recorded, and parallel calls are listed "
+                 "in request order, not finish order."),
+    }
 
 # --------------------------------------------------------------------------
 # The run
@@ -246,6 +393,9 @@ def _usage(response) -> dict:
         "prompt_token_count",
         "candidates_token_count",
         "thoughts_token_count",
+        # Part of the SDK's own total, so the page never has to print an
+        # equation that does not add up.
+        "tool_use_prompt_token_count",
         "cached_content_token_count",
         "total_token_count",
     ):
@@ -278,6 +428,7 @@ def run_agent(
     client=None,
     runner: ToolRunner | None = None,
     model: str | None = None,
+    deadline_seconds: float = RUN_DEADLINE_SECONDS,
 ) -> dict:
     harness = validate_harness(harness)
     # One id for one logical execution. The server's RunGuard makes it and
@@ -332,7 +483,39 @@ def run_agent(
     config = types.GenerateContentConfig(**config_kwargs)
 
     started = time.monotonic()
+    deadline = started + deadline_seconds
+    runner.deadline = deadline
     steps: list[dict] = []
+    call_records: list[dict] = []
+    trace_id = None
+    plan_checked: dict = {}
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise AgentError(
+                "run_deadline",
+                f"The run reached its {deadline_seconds:g} second time limit, "
+                "so it was stopped instead of holding the only run slot. "
+                "Model quota may already have been spent.",
+            )
+        return left
+
+    def stamp(span) -> None:
+        span.set_attribute("app.dependency_count", runner.dependency_count)
+        span.set_attribute("app.tool_calls", runner.tool_calls)
+        span.set_attribute("app.tool_calls_requested", runner.tool_calls_requested)
+        span.set_attribute("app.tool_calls_deduped", runner.tool_calls_deduped)
+        span.set_attribute("app.tool_failures", runner.failures)
+        span.set_attribute("app.tool_cache_hits", runner.cache_hits)
+        span.set_attribute("app.tool_retries", runner.retries)
+        span.set_attribute("app.model_steps", len(steps))
+        if runner.provenance:
+            span.set_attribute("app.manifest_pinned", runner.provenance["pinned"])
+            span.set_attribute("app.manifest_sha256", runner.provenance["manifest_sha256"])
+            if runner.provenance["commit_sha"]:
+                span.set_attribute("app.manifest_commit_sha",
+                                   runner.provenance["commit_sha"])
     plan = ""
     attributes = {
         "sentry.op": "gen_ai.invoke_agent",
@@ -350,8 +533,15 @@ def run_agent(
     }
     with tracing.start_run_span(f"invoke_agent {AGENT_NAME}", attributes,
                                 session_id=session_id) as span:
+        # The trace this run is actually in, so the HTTP response can name
+        # it instead of a person matching timestamps in a dashboard.
+        # None when Sentry is not connected; never invented.
+        trace_id = getattr(span, "trace_id", None)
         try:
             for step in range(1, MAX_MODEL_STEPS + 1):
+                config.http_options = types.HttpOptions(
+                    timeout=max(1, int(min(MODEL_TIMEOUT_SECONDS, remaining()) * 1000)))
+                model_started = time.monotonic()
                 try:
                     response = client.models.generate_content(
                         model=model, contents=contents, config=config
@@ -363,7 +553,13 @@ def run_agent(
                         f"{redact(str(exc))[:300]}",
                     ) from None
                 steps.append({"step": step, "usage": _usage(response),
-                              "finish_reason": _finish_reason(response)})
+                              "finish_reason": _finish_reason(response),
+                              # Measured here, around the SDK call. The
+                              # Sentry span is the tracing record; this is
+                              # the same call's length for the response,
+                              # with no start position attached.
+                              "duration_seconds": round(
+                                  time.monotonic() - model_started, 6)})
                 calls = [
                     ToolCall(
                         name=str(getattr(c, "name", "") or ""),
@@ -380,11 +576,21 @@ def run_agent(
                             "The model returned neither tool calls nor a plan.",
                         )
                     break
+                remaining()
+                if runner.tool_calls_requested + len(calls) > MAX_TOOL_CALLS_REQUESTED:
+                    runner.note_requested(len(calls))
+                    raise AgentError(
+                        "tool_call_limit_reached",
+                        f"The model asked for more than {MAX_TOOL_CALLS_REQUESTED} "
+                        "tool calls in one run, so the run was stopped before "
+                        "that batch ran.",
+                    )
                 candidates = getattr(response, "candidates", None) or []
                 if candidates and getattr(candidates[0], "content", None) is not None:
                     contents.append(candidates[0].content)
-                results = execute_tool_calls(calls, runner, harness, model)
-                steps[-1]["tools"] = [c.name for c in calls]
+                results = execute_tool_calls(calls, runner, harness, model,
+                                             step=step, records=call_records)
+                steps[-1]["tools"] = [redact(c.name)[:60] for c in calls]
                 contents.append(
                     types.Content(
                         role="user",
@@ -404,24 +610,12 @@ def run_agent(
                 )
         except AgentError as exc:
             tracing.mark_error(span, exc.code, exc.message)
-            span.set_attribute("app.dependency_count", runner.dependency_count)
-            span.set_attribute("app.tool_calls", runner.tool_calls)
-            span.set_attribute("app.tool_calls_requested", runner.tool_calls_requested)
-            span.set_attribute("app.tool_calls_deduped", runner.tool_calls_deduped)
-            span.set_attribute("app.tool_failures", runner.failures)
-            span.set_attribute("app.tool_cache_hits", runner.cache_hits)
-            span.set_attribute("app.tool_retries", runner.retries)
-            span.set_attribute("app.model_steps", len(steps))
+            stamp(span)
             raise
+        plan_checked = check_plan(plan, runner.facts)
         span.set_attribute("gen_ai.output.messages", tracing.messages_json("assistant", plan))
-        span.set_attribute("app.dependency_count", runner.dependency_count)
-        span.set_attribute("app.tool_calls", runner.tool_calls)
-        span.set_attribute("app.tool_calls_requested", runner.tool_calls_requested)
-        span.set_attribute("app.tool_calls_deduped", runner.tool_calls_deduped)
-        span.set_attribute("app.tool_failures", runner.failures)
-        span.set_attribute("app.tool_cache_hits", runner.cache_hits)
-        span.set_attribute("app.tool_retries", runner.retries)
-        span.set_attribute("app.model_steps", len(steps))
+        span.set_attribute("app.plan_warnings", plan_checked["warning_count"])
+        stamp(span)
 
     return {
         "run_id": run_id,
@@ -440,5 +634,9 @@ def run_agent(
         "model_steps": len(steps),
         "steps": steps,
         "wall_seconds": round(time.monotonic() - started, 3),
+        "manifest_provenance": runner.provenance,
+        "plan_check": plan_checked,
+        "execution": _execution(runner, call_records),
+        "sentry_trace_id": trace_id,
         "sentry": tracing.tracing_status(),
     }

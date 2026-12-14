@@ -127,6 +127,10 @@ def _scenario(mode: str) -> dict:
             self.failures = 0
             self.cache_hits = 0
             self.retries = 0
+            self.deadline = None
+            self.provenance = None
+            self.facts = {"dependencies": [], "lookups": {}, "advisories": {},
+                          "sources": [], "failures": []}
             self._lock = threading.Lock()
             self._on_fetch = on_fetch
 
@@ -193,7 +197,8 @@ def _scenario(mode: str) -> dict:
         result = one_run(harness, **kwargs)
         with lock:
             results.append({"label": label, "run_id": result["run_id"],
-                            "harness": result["harness"]})
+                            "harness": result["harness"],
+                            "sentry_trace_id": result["sentry_trace_id"]})
         return result
 
     def guard(fn, *args):
@@ -396,6 +401,8 @@ class TraceBoundaryTests(unittest.TestCase):
         for run in runs:
             root = roots[run["run_id"]]
             self.assertEqual(root["app.harness"], run["harness"])
+            # The response names the trace the SDK actually put it in.
+            self.assertEqual(run["sentry_trace_id"], root["trace_id"])
             self.check_tree(spans, root)
 
     def test_separate_request_threads_get_separate_traces(self):

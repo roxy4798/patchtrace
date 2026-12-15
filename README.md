@@ -139,7 +139,7 @@ after reading one manifest.
 
 The four Sentry screenshots used for the submission are the original
 1920x959 JPEG browser captures, with no conversion or upscale. The master
-demo video is native 1920x1080, 163.8 seconds, -17.10 LUFS. Binary media
+demo video is native 1920x1080, 172.60 seconds, -17.11 LUFS, true peak -1.16 dBTP. Binary media
 are not in this text branch.
 
 ## Run it

@@ -114,8 +114,8 @@ scope with `sentry_sdk.new_scope()` before executing.
 - Not merged into `main`, not deployed, and not verified by a production
   run. Railway auto-deploys only `main`.
 - Screenshots: four original 1920x959 JPEG Sentry browser captures, no
-  conversion or upscale. Master video: native 1920x1080, 163.8s,
-  -17.10 LUFS, with a caption saying the second fix was tested locally,
+  conversion or upscale. Master video: native 1920x1080, 172.60s,
+  -17.11 LUFS, true peak -1.16 dBTP, with a caption saying the second fix was tested locally,
   not in production. Binary media are not in the text branch.
 
 Limits of the local tests, stated plainly:

@@ -136,6 +136,32 @@ def start_span(name: str, attributes: dict):
 
 
 @contextlib.contextmanager
+def forked_scope():
+    """A Sentry scope of this thread's own, forked from the current one.
+
+    ``contextvars.copy_context()`` copies the ContextVar bindings, not
+    the objects they point at, so worker threads handed a copied context
+    still share one Scope object. A span stores the active span on that
+    object (``scope.span = self`` when it starts, the previous span when
+    it ends), so parallel workers overwrite each other's active span and
+    the next span a worker starts is parented to a sibling tool, or to a
+    sibling's HTTP span, instead of the run root. That is what the
+    production trace of 15 December 2026 showed.
+
+    ``new_scope()`` forks the current scope: the copy keeps the root span
+    as its active span, but starting and ending spans in it touches only
+    the copy. It must be entered inside the worker thread, after the
+    copied context is running, so each worker forks for itself.
+    """
+    sentry_sdk = _sentry() if _state["initialised"] else None
+    if sentry_sdk is None:
+        yield
+        return
+    with sentry_sdk.new_scope():
+        yield
+
+
+@contextlib.contextmanager
 def start_run_span(name: str, attributes: dict, session_id: str | None = None):
     """The root span of one run, in a trace of its own.
 

@@ -292,14 +292,23 @@ def execute_tool_calls(
         if len(executed) == 1:
             outcomes = [_execute_one(executed[0], runner, harness, model)]
         else:
-            # copy_context keeps the active Sentry span as the parent, so
-            # parallel tool spans stay siblings under invoke_agent instead of
-            # floating off into their own traces.
+            # copy_context carries the run's Sentry context into the
+            # worker, but only the bindings: every worker would still
+            # share one Scope object, and a span stores the active span
+            # on that object, so parallel tools parented each other in
+            # the production trace. Each worker therefore forks the
+            # scope for itself before executing; the fork keeps the root
+            # span active, so tools stay siblings under invoke_agent and
+            # their HTTP spans stay under their own tool.
+            def execute_isolated(call):
+                with tracing.forked_scope():
+                    return _execute_one(call, runner, harness, model)
+
             contexts = [contextvars.copy_context() for _ in executed]
             with ThreadPoolExecutor(
                     max_workers=min(MAX_PARALLEL_TOOLS, len(executed))) as pool:
                 futures = [
-                    pool.submit(ctx.run, _execute_one, call, runner, harness, model)
+                    pool.submit(ctx.run, execute_isolated, call)
                     for ctx, call in zip(contexts, executed)
                 ]
                 outcomes = [future.result() for future in futures]
